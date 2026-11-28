@@ -399,6 +399,7 @@ const translate = async (
 
 const {
   requireStaff,
+  requireMenuEditor,
   requireRestaurant,
   isDocumentId,
 } = require("../utils/staffAuth");
@@ -414,13 +415,41 @@ exports.translateText = onAppCall(
   }
 );
 
+const BATCH_TIMEOUT_SECONDS = 540;
+const BATCH_LEASE_MS = (BATCH_TIMEOUT_SECONDS + 60) * 1000;
+
+const acquireBatchLease = async (jobRef, owner) =>
+  db.runTransaction(async (tx) => {
+    const existing = (await tx.get(jobRef)).data();
+    const now = Date.now();
+    if (existing?.expiresAt > now)
+      throw new HttpsError(
+        "failed-precondition",
+        "別の端末で翻訳を更新中です。",
+        { reason: "translation_in_progress" }
+      );
+    const expiresAt = now + BATCH_LEASE_MS;
+    tx.set(jobRef, { owner, expiresAt });
+    return expiresAt;
+  });
+
+const releaseBatchLease = async (jobRef, owner) =>
+  db.runTransaction(async (tx) => {
+    const job = (await tx.get(jobRef)).data();
+    if (job?.owner === owner) tx.delete(jobRef);
+  });
+
 // A full menu in both modes exceeded the 256MiB default (286-314MiB observed)
 // and the 60s default timeout: every field is translated one by one.
 // Keep in sync with BATCH_TRANSLATE_TIMEOUT_MS in src/services/api.js.
 exports.batchTranslateMenu = onAppCall(
-  { secrets: ["DEEPL_API_KEY"], memory: "512MiB", timeoutSeconds: 540 },
+  {
+    secrets: ["DEEPL_API_KEY"],
+    memory: "512MiB",
+    timeoutSeconds: BATCH_TIMEOUT_SECONDS,
+  },
   async (request) => {
-    const staffRestaurantId = await requireStaff(request);
+    const staffRestaurantId = await requireMenuEditor(request);
     const {
       restaurantId,
       targetLang,
@@ -437,60 +466,78 @@ exports.batchTranslateMenu = onAppCall(
     requireDeepLKey();
 
     const storeRef = db.collection("restaurants").doc(restaurantId);
-    const [menuSnapshot, categorySnapshot] = await Promise.all([
-      storeRef.collection("menu_items").get(),
-      storeRef.collection("menu_categories").get(),
-    ]);
-    const documents = [...menuSnapshot.docs, ...categorySnapshot.docs];
-    if (documents.length > 450)
-      throw new HttpsError(
-        "resource-exhausted",
-        "一括翻訳は料理・カテゴリ合計450件以下で実行してください"
-      );
-    const batch = db.batch();
-    const results = [];
-    for (const doc of documents) {
-      const menuItem = doc.data();
-      const updateData = {};
-      for (const field of ["name", "description"]) {
-        const source = menuItem[`${field}_ja`];
-        if (!source) continue;
-        for (const useDictionary of generateBothModes
-          ? [true, false]
-          : [true]) {
-          let result;
-          try {
-            result = await translate(source, targetLang, useDictionary);
-          } catch (error) {
-            if (error instanceof HttpsError)
-              throw new HttpsError(error.code, error.message, {
-                ...error.details,
-                field,
-                mode: useDictionary ? "dictionary" : "deepl_only",
-                documentPath: doc.ref.path,
-                status: "failed",
-              });
-            throw new HttpsError("internal", "翻訳処理に失敗しました");
+    const jobRef = storeRef.collection("translation_jobs").doc("batch");
+    const owner = crypto.randomUUID();
+    const expiresAt = await acquireBatchLease(jobRef, owner);
+    try {
+      const [menuSnapshot, categorySnapshot] = await Promise.all([
+        storeRef.collection("menu_items").get(),
+        storeRef.collection("menu_categories").get(),
+      ]);
+      const documents = [...menuSnapshot.docs, ...categorySnapshot.docs];
+      if (documents.length > 450)
+        throw new HttpsError(
+          "resource-exhausted",
+          "一括翻訳は料理・カテゴリ合計450件以下で実行してください"
+        );
+      const updates = [];
+      for (const doc of documents) {
+        const menuItem = doc.data();
+        const updateData = {};
+        for (const field of ["name", "description"]) {
+          const source = menuItem[`${field}_ja`];
+          if (!source) continue;
+          for (const useDictionary of generateBothModes
+            ? [true, false]
+            : [true]) {
+            if (Date.now() >= expiresAt)
+              throw new HttpsError("aborted", "翻訳の更新期限が切れました。");
+            let result;
+            try {
+              result = await translate(source, targetLang, useDictionary);
+            } catch (error) {
+              if (error instanceof HttpsError)
+                throw new HttpsError(error.code, error.message, {
+                  ...error.details,
+                  field,
+                  mode: useDictionary ? "dictionary" : "deepl_only",
+                  documentPath: doc.ref.path,
+                  status: "failed",
+                });
+              throw new HttpsError("internal", "翻訳処理に失敗しました");
+            }
+            const key = `${field}_${targetLang}${useDictionary ? "" : "_nodic"}`;
+            updateData[key] = result.translatedText;
+            updateData[`${key}_translation`] = {
+              schemaVersion: 1,
+              sourceText: source,
+              mode: useDictionary ? "dictionary" : "deepl_only",
+              method: result.method,
+              status: result.status,
+              usedDictionary: result.usedDictionary,
+              foundTermsCount: result.foundTermsCount,
+            };
           }
-          const key = `${field}_${targetLang}${useDictionary ? "" : "_nodic"}`;
-          updateData[key] = result.translatedText;
-          updateData[`${key}_translation`] = {
-            schemaVersion: 1,
-            sourceText: source,
-            mode: useDictionary ? "dictionary" : "deepl_only",
-            method: result.method,
-            status: result.status,
-            usedDictionary: result.usedDictionary,
-            foundTermsCount: result.foundTermsCount,
-          };
         }
+        if (Object.keys(updateData).length)
+          updates.push({ ref: doc.ref, data: updateData });
       }
-      if (Object.keys(updateData).length) {
-        batch.update(doc.ref, updateData);
-        results.push({ id: doc.id, ...updateData });
-      }
+      await db.runTransaction(async (tx) => {
+        const job = (await tx.get(jobRef)).data();
+        if (job?.owner !== owner || job.expiresAt <= Date.now())
+          throw new HttpsError("aborted", "翻訳の更新期限が切れました。");
+        for (const { ref, data } of updates) tx.update(ref, data);
+        tx.delete(jobRef);
+      });
+      return {
+        count: updates.length,
+        items: updates.map(({ ref, data }) => ({ id: ref.id, ...data })),
+      };
+    } catch (error) {
+      // Cleanup is best effort; an unavailable Firestore cannot hide the
+      // original error, and the saved lease still expires after a timeout.
+      await releaseBatchLease(jobRef, owner).catch(() => {});
+      throw error;
     }
-    await batch.commit();
-    return { count: results.length, items: results };
   }
 );
