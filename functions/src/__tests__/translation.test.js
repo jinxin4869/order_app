@@ -586,3 +586,30 @@ test("a failed publication rolls back menu updates and releases the lease", asyn
   expect(mockDb.read(second)).toEqual({ name_ja: "料理二" });
   expect(mockDb.read(translationJob)).toBeUndefined();
 });
+
+test("the one-store batch has more memory while single translation keeps its original limit", () => {
+  expect(api.batchTranslateMenu.options.memory).toBe("1GiB");
+  expect(api.translateText.options.memory).toBe("512MiB");
+});
+
+test("batch memory log contains only process measurements at defined checkpoints", async () => {
+  const log = jest.spyOn(require("firebase-functions/logger"), "info");
+  mockDb.seed("restaurants/rest-test/menu_items/dish", { name_ja: "試験料理" });
+  await api.batchTranslateMenu(batchRequest());
+  expect(log).toHaveBeenCalledTimes(1);
+  const [event, measurements] = log.mock.calls[0];
+  expect(event).toBe("batchTranslateMenu memory");
+  expect(Object.keys(measurements)).toEqual([
+    "start",
+    "afterRead",
+    "beforeCommit",
+    "finish",
+  ]);
+  for (const sample of Object.values(measurements)) {
+    expect(sample).toEqual({
+      rssMiB: expect.any(Number),
+      heapUsedMiB: expect.any(Number),
+      externalMiB: expect.any(Number),
+    });
+  }
+});

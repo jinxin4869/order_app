@@ -6,6 +6,7 @@
 
 const { onAppCall } = require("../utils/callable");
 const { HttpsError } = require("firebase-functions/v2/https");
+const logger = require("firebase-functions/logger");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const crypto = require("crypto");
 const morphological = require("../morphological");
@@ -439,13 +440,21 @@ const releaseBatchLease = async (jobRef, owner) =>
     if (job?.owner === owner) tx.delete(jobRef);
   });
 
-// A full menu in both modes exceeded the 256MiB default (286-314MiB observed)
-// and the 60s default timeout: every field is translated one by one.
-// Keep in sync with BATCH_TRANSLATE_TIMEOUT_MS in src/services/api.js.
+const translationMemory = () => {
+  const { rss, heapUsed, external } = process.memoryUsage();
+  const mib = (bytes) => Math.round(bytes / (1024 * 1024));
+  return {
+    rssMiB: mib(rss),
+    heapUsedMiB: mib(heapUsed),
+    externalMiB: mib(external),
+  };
+};
+
+// Keep the timeout in sync with BATCH_TRANSLATE_TIMEOUT_MS in src/services/api.js.
 exports.batchTranslateMenu = onAppCall(
   {
     secrets: ["DEEPL_API_KEY"],
-    memory: "512MiB",
+    memory: "1GiB",
     timeoutSeconds: BATCH_TIMEOUT_SECONDS,
   },
   async (request) => {
@@ -469,12 +478,14 @@ exports.batchTranslateMenu = onAppCall(
     const jobRef = storeRef.collection("translation_jobs").doc("batch");
     const owner = crypto.randomUUID();
     const expiresAt = await acquireBatchLease(jobRef, owner);
+    const memory = { start: translationMemory() };
     try {
       const [menuSnapshot, categorySnapshot] = await Promise.all([
         storeRef.collection("menu_items").get(),
         storeRef.collection("menu_categories").get(),
       ]);
       const documents = [...menuSnapshot.docs, ...categorySnapshot.docs];
+      memory.afterRead = translationMemory();
       if (documents.length > 450)
         throw new HttpsError(
           "resource-exhausted",
@@ -522,6 +533,7 @@ exports.batchTranslateMenu = onAppCall(
         if (Object.keys(updateData).length)
           updates.push({ ref: doc.ref, data: updateData });
       }
+      memory.beforeCommit = translationMemory();
       await db.runTransaction(async (tx) => {
         const job = (await tx.get(jobRef)).data();
         if (job?.owner !== owner || job.expiresAt <= Date.now())
@@ -538,6 +550,11 @@ exports.batchTranslateMenu = onAppCall(
       // original error, and the saved lease still expires after a timeout.
       await releaseBatchLease(jobRef, owner).catch(() => {});
       throw error;
+    } finally {
+      logger.info("batchTranslateMenu memory", {
+        ...memory,
+        finish: translationMemory(),
+      });
     }
   }
 );
