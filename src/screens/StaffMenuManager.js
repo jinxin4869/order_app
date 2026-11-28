@@ -196,16 +196,28 @@ const StaffMenuManager = ({ restaurantId, canEditMenu = false }) => {
           text: "更新する",
           onPress: async () => {
             setSaving("translations");
-            setMessage("翻訳を更新しています…");
+            setMessage(
+              "翻訳を更新しています。数分かかることがあります。画面を閉じずにお待ちください…"
+            );
+            let englishUpdated = false;
             try {
-              for (const language of ["en", "zh"])
-                await batchTranslateMenu(restaurantId, language, {
-                  generateBothModes: true,
-                });
+              await batchTranslateMenu(restaurantId, "en", {
+                generateBothModes: true,
+              });
+              englishUpdated = true;
+              await batchTranslateMenu(restaurantId, "zh", {
+                generateBothModes: true,
+              });
               setMessage("英語・中国語の翻訳を更新しました。");
-            } catch {
+            } catch (error) {
+              const message =
+                error?.cause?.details?.reason === "translation_in_progress"
+                  ? "別の端末で翻訳を更新中です。時間を置いてもう一度お試しください。"
+                  : "翻訳を更新できませんでした。時間を置いてもう一度お試しください。更新できなかった翻訳は、お客様の画面で日本語の原文として表示されます。";
               setMessage(
-                "翻訳を更新できませんでした。時間を置いてもう一度お試しください。更新できなかった翻訳は、お客様の画面で日本語の原文として表示されます。"
+                englishUpdated
+                  ? `英語の更新は完了しました。中国語の更新を完了できませんでした。${message}`
+                  : message
               );
             } finally {
               setSaving(null);

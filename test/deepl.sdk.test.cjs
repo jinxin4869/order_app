@@ -43,17 +43,18 @@ async function main() {
   const server = http.createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
-    requests.push({
-      method: request.method,
-      path: request.url,
-      body: new URLSearchParams(body),
-    });
+    const form = new URLSearchParams(body);
+    requests.push({ method: request.method, path: request.url, body: form });
     response.writeHead(200, { "content-type": "application/json" });
     response.end(
       JSON.stringify({
-        translations: [
-          { detected_source_language: "JA", text: "Synthetic translation" },
-        ],
+        translations: form.getAll("text").map((_, index) => ({
+          detected_source_language: "JA",
+          text:
+            index === 0
+              ? "Synthetic translation"
+              : "Second synthetic translation",
+        })),
       })
     );
   });
@@ -85,7 +86,23 @@ async function main() {
       assert.equal(request.body.get("target_lang").toUpperCase(), target);
       assert.equal(request.body.get("preserve_formatting"), "1");
     }
-    assert.equal(requests.length, 2);
+    const texts = [
+      "<menu_text><d0>Tempura</d0>一</menu_text>",
+      "<menu_text><d0>Tofu</d0>二</menu_text>",
+    ];
+    const results = await translator.translateText(texts, "JA", "en-US", {
+      tagHandling: "xml",
+      ignoreTags: ["d0"],
+    });
+    assert.deepEqual(
+      results.map(({ text }) => text),
+      ["Synthetic translation", "Second synthetic translation"]
+    );
+    const request = requests.at(-1);
+    assert.deepEqual(request.body.getAll("text"), texts);
+    assert.equal(request.body.get("tag_handling"), "xml");
+    assert.equal(request.body.get("ignore_tags"), "d0");
+    assert.equal(requests.length, 3);
     console.log(
       "DeepL SDK: English/Chinese translation requests and response parsing passed against a loopback fixture."
     );

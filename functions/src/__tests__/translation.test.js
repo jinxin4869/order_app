@@ -2,6 +2,7 @@ const { createFirestore } = require("../../test-support/firestore");
 const { staff, staffUser } = require("../../test-support/staff");
 let mockDb;
 let mockTranslate;
+let mockTranslateRequest;
 let mockGetUser;
 jest.mock("firebase-admin/auth", () => ({
   getAuth: () => ({ getUser: (...args) => mockGetUser(...args) }),
@@ -32,7 +33,7 @@ jest.mock("../morphological", () => ({
 }));
 jest.mock("deepl-node", () => ({
   Translator: jest.fn(() => ({
-    translateText: (...args) => mockTranslate(...args),
+    translateText: (...args) => mockTranslateRequest(...args),
   })),
 }));
 let api;
@@ -40,8 +41,21 @@ beforeEach(() => {
   jest.resetModules();
   process.env.DEEPL_API_KEY = "synthetic-test-key-not-a-real-secret";
   mockTranslate = jest.fn(async () => ({ text: "Synthetic translation" }));
+  mockTranslateRequest = jest.fn(async (input, ...args) =>
+    Array.isArray(input)
+      ? Promise.all(input.map((text) => mockTranslate(text, ...args)))
+      : mockTranslate(input, ...args)
+  );
   mockDb = createFirestore();
-  mockGetUser = jest.fn(async () => staffUser());
+  mockGetUser = jest.fn(async () =>
+    staffUser({
+      customClaims: {
+        role: "staff",
+        restaurantId: "rest-test",
+        canEditMenu: true,
+      },
+    })
+  );
   api = require("../translation");
 });
 test("unsupported target languages are rejected by the real handler", async () => {
@@ -112,6 +126,17 @@ test.each([
     expect(mockDb.writes).toHaveLength(0);
   }
 );
+test("staff without menu edit permission do not acquire a translation lease", async () => {
+  mockGetUser.mockResolvedValueOnce(staffUser());
+  await expect(
+    api.batchTranslateMenu({
+      auth: staff(),
+      data: { restaurantId: "rest-test", targetLang: "en" },
+    })
+  ).rejects.toMatchObject({ code: "permission-denied" });
+  expect(mockDb.writes).toHaveLength(0);
+  expect(mockTranslate).not.toHaveBeenCalled();
+});
 test("staff can translate their own store", async () => {
   expect(
     await api.batchTranslateMenu({
@@ -359,7 +384,8 @@ test("lost protected tags cannot be cached or committed as hybrid success", asyn
       data: { restaurantId: "rest-test", targetLang: "en" },
     })
   ).rejects.toMatchObject({ code: "unavailable" });
-  expect(mockDb.writes).toHaveLength(0);
+  expect(mockDb.writes.map(({ path }) => path)).toEqual([translationJob]);
+  expect(mockDb.read(translationJob)).toBeUndefined();
 });
 test("dictionary revisions invalidate hybrid cache while methods without applied terms stay truthful", async () => {
   dictionary();
@@ -493,3 +519,252 @@ test.each([
     );
   }
 );
+
+const translationJob = "restaurants/rest-test/translation_jobs/batch";
+const batchRequest = (targetLang = "en") => ({
+  auth: staff(),
+  data: { restaurantId: "rest-test", targetLang },
+});
+
+test("a second batch for the same store is rejected even in another language", async () => {
+  mockDb.seed("restaurants/rest-test/menu_items/dish", { name_ja: "試験料理" });
+  let finish;
+  let started;
+  const translating = new Promise((resolve) => {
+    started = resolve;
+  });
+  mockTranslate.mockImplementationOnce(() => {
+    started();
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  const first = api.batchTranslateMenu(batchRequest());
+  await translating;
+  try {
+    await expect(
+      api.batchTranslateMenu(batchRequest("zh"))
+    ).rejects.toMatchObject({
+      code: "failed-precondition",
+      details: { reason: "translation_in_progress" },
+    });
+    expect(mockTranslate).toHaveBeenCalledTimes(1);
+  } finally {
+    finish({ text: "Synthetic translation" });
+    await first;
+  }
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
+
+test("an expired translation lease is replaced and cleared when the next job succeeds", async () => {
+  mockDb.seed(translationJob, { owner: "old-job", expiresAt: Date.now() - 1 });
+  await expect(api.batchTranslateMenu(batchRequest())).resolves.toMatchObject({
+    count: 0,
+  });
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
+
+test("a replaced job cannot publish results or release its replacement's lease", async () => {
+  const dish = "restaurants/rest-test/menu_items/dish";
+  mockDb.seed(dish, { name_ja: "試験料理" });
+  const replacement = { owner: "replacement", expiresAt: Date.now() + 600000 };
+  mockTranslate.mockImplementationOnce(async () => {
+    mockDb.seed(translationJob, replacement);
+    return { text: "Old result" };
+  });
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toMatchObject({
+    code: "aborted",
+  });
+  expect(mockDb.read(dish)).toEqual({ name_ja: "試験料理" });
+  expect(mockDb.read(translationJob)).toEqual(replacement);
+});
+
+test("a failed publication rolls back menu updates and releases the lease", async () => {
+  const first = "restaurants/rest-test/menu_items/first";
+  const second = "restaurants/rest-test/menu_items/second";
+  mockDb.seed(first, { name_ja: "料理一" });
+  mockDb.seed(second, { name_ja: "料理二" });
+  mockDb.failNextWrite(second);
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toThrow(
+    "Synthetic write failure"
+  );
+  expect(mockDb.read(first)).toEqual({ name_ja: "料理一" });
+  expect(mockDb.read(second)).toEqual({ name_ja: "料理二" });
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
+
+test("the one-store batch has more memory while single translation keeps its original limit", () => {
+  expect(api.batchTranslateMenu.options.memory).toBe("1GiB");
+  expect(api.translateText.options.memory).toBe("512MiB");
+});
+
+test("batch memory log contains only process measurements at defined checkpoints", async () => {
+  const log = jest.spyOn(require("firebase-functions/logger"), "info");
+  mockDb.seed("restaurants/rest-test/menu_items/dish", { name_ja: "試験料理" });
+  await api.batchTranslateMenu(batchRequest());
+  expect(log).toHaveBeenCalledTimes(1);
+  const [event, measurements] = log.mock.calls[0];
+  expect(event).toBe("batchTranslateMenu memory");
+  expect(Object.keys(measurements)).toEqual([
+    "start",
+    "afterRead",
+    "beforeCommit",
+    "finish",
+  ]);
+  for (const sample of Object.values(measurements)) {
+    expect(sample).toEqual({
+      rssMiB: expect.any(Number),
+      heapUsedMiB: expect.any(Number),
+      externalMiB: expect.any(Number),
+    });
+  }
+});
+
+test("a cold full menu groups requests and preserves response order for both modes", async () => {
+  for (let index = 0; index < 126; index++) {
+    const collection = index < 116 ? "menu_items" : "menu_categories";
+    mockDb.seed(`restaurants/rest-test/${collection}/entry-${index}`, {
+      name_ja: `料理${index}`,
+      description_ja: `説明${index}`,
+    });
+  }
+  mockTranslateRequest.mockImplementation(async (texts) =>
+    Array.isArray(texts)
+      ? texts.map((text) => ({ text: `EN:${text}` }))
+      : { text: `EN:${texts}` }
+  );
+  const request = batchRequest();
+  request.data.generateBothModes = true;
+  const result = await api.batchTranslateMenu(request);
+  expect(result.count).toBe(126);
+  expect(mockTranslateRequest).toHaveBeenCalledTimes(13);
+  const sent = mockTranslateRequest.mock.calls.flatMap(([texts]) => texts);
+  expect(sent).toHaveLength(504);
+  expect(
+    mockDb.read("restaurants/rest-test/menu_categories/entry-125")
+  ).toMatchObject({
+    name_en: "EN:料理125",
+    description_en_nodic: "EN:説明125",
+    name_en_translation: {
+      sourceText: "料理125",
+      mode: "dictionary",
+      status: "ready",
+    },
+    description_en_nodic_translation: {
+      sourceText: "説明125",
+      mode: "deepl_only",
+      status: "ready",
+    },
+  });
+});
+
+test("a batch separates options and validates protected text item by item", async () => {
+  dictionary();
+  for (const [id, text] of [
+    ["a", "親子丼です"],
+    ["b", "親子丼をどうぞ"],
+    ["c", "親子丼と親子丼"],
+  ])
+    mockDb.seed(`restaurants/rest-test/menu_items/${id}`, { name_ja: text });
+  mockTranslateRequest.mockImplementation(
+    async (texts, source, target, options) =>
+      texts.map((text) => ({ text: options.ignoreTags ? text : `Raw:${text}` }))
+  );
+  const request = batchRequest();
+  request.data.generateBothModes = true;
+  await api.batchTranslateMenu(request);
+  const calls = mockTranslateRequest.mock.calls;
+  expect(
+    calls.map(([texts, , , options]) => [texts.length, options.ignoreTags])
+  ).toEqual([
+    [2, ["d0"]],
+    [3, undefined],
+    [1, ["d0", "d1"]],
+  ]);
+  expect(mockDb.read("restaurants/rest-test/menu_items/b")).toMatchObject({
+    name_en: "Oyakodonをどうぞ",
+    name_en_nodic: "Raw:親子丼をどうぞ",
+    name_en_translation: {
+      method: "hybrid",
+      usedDictionary: true,
+      foundTermsCount: 1,
+    },
+  });
+  expect(mockDb.read("restaurants/rest-test/menu_items/c").name_en).toBe(
+    "OyakodonとOyakodon"
+  );
+});
+
+test("large UTF-8 form data is split before it reaches DeepL's request size limit", async () => {
+  for (const [id, character] of [
+    ["first", "寿"],
+    ["second", "司"],
+  ])
+    mockDb.seed(`restaurants/rest-test/menu_items/${id}`, {
+      name_ja: character.repeat(10000),
+    });
+  await api.batchTranslateMenu(batchRequest());
+  expect(mockTranslateRequest).toHaveBeenCalledTimes(2);
+  for (const [texts] of mockTranslateRequest.mock.calls) {
+    expect(texts).toHaveLength(1);
+    expect(
+      Buffer.byteLength(new URLSearchParams({ text: texts[0] }).toString())
+    ).toBeLessThan(128 * 1024);
+  }
+});
+
+test("an incomplete response in a later request leaves the entire menu unchanged", async () => {
+  const prefix = "restaurants/rest-test/menu_items/";
+  for (let index = 0; index < 41; index++)
+    mockDb.seed(prefix + index, { name_ja: `料理${index}` });
+  mockTranslateRequest
+    .mockResolvedValueOnce(
+      Array.from({ length: 40 }, () => ({ text: "Valid" }))
+    )
+    .mockResolvedValueOnce([]);
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toMatchObject({
+    code: "unavailable",
+  });
+  expect(mockDb.read(prefix + "0")).toEqual({ name_ja: "料理0" });
+  expect(mockDb.read(prefix + "40")).toEqual({ name_ja: "料理40" });
+});
+
+test("a protected singleton near the request limit still fits", async () => {
+  dictionary();
+  mockDb.seed("restaurants/rest-test/menu_items/dish", {
+    name_ja: "親子丼".repeat(3252),
+  });
+  mockTranslateRequest.mockImplementation(
+    async (texts, source, target, options) => {
+      const form = new URLSearchParams({
+        target_lang: target,
+        source_lang: "ja",
+        show_billed_characters: "1",
+        text: texts[0],
+        tag_handling: options.tagHandling,
+        ignore_tags: options.ignoreTags.join(","),
+      });
+      const size = Buffer.byteLength(form.toString());
+      expect(size).toBeGreaterThan(127 * 1024);
+      expect(size).toBeLessThanOrEqual(128 * 1024);
+      return [{ text: texts[0] }];
+    }
+  );
+  await expect(api.batchTranslateMenu(batchRequest())).resolves.toMatchObject({
+    count: 1,
+    items: [{ name_en: "Oyakodon".repeat(3252) }],
+  });
+  expect(mockTranslateRequest).toHaveBeenCalledTimes(1);
+});
+
+test("a blank result is attributed to its matching field and does not update the menu", async () => {
+  const path = "restaurants/rest-test/menu_items/dish";
+  const original = { name_ja: "お茶", description_ja: "温かい飲み物" };
+  mockDb.seed(path, original);
+  mockTranslateRequest.mockResolvedValueOnce([{ text: "Tea" }, { text: " " }]);
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toMatchObject({
+    code: "unavailable",
+    details: { documentPath: path, field: "description", mode: "dictionary" },
+  });
+  expect(mockDb.read(path)).toEqual(original);
+});
