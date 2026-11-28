@@ -9,6 +9,7 @@ const { HttpsError } = require("firebase-functions/v2/https");
 const logger = require("firebase-functions/logger");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const crypto = require("crypto");
+const { URLSearchParams } = require("node:url");
 const morphological = require("../morphological");
 const synonyms = require("../morphological/synonyms");
 const {
@@ -187,9 +188,10 @@ const saveToCache = async (sourceText, targetLang, result) => {
 
 /**
  * DeepL APIで翻訳
- * @param {string} text - 翻訳対象テキスト
+ * @param {string|string[]} text - 翻訳対象テキスト
  * @param {string} targetLang - 翻訳先言語コード
- * @return {Promise<string>} - 翻訳後テキスト
+ * @param {Object} options - DeepLのリクエスト設定
+ * @return {Promise<string|string[]>} - 翻訳後テキスト
  */
 const translateWithDeepL = async (text, targetLang, options = {}) => {
   const key = requireDeepLKey();
@@ -207,9 +209,14 @@ const translateWithDeepL = async (text, targetLang, options = {}) => {
       targetLangCode,
       options
     );
-    if (!result || typeof result.text !== "string" || !result.text.trim())
-      throw new Error("Empty translation");
-    return result.text;
+    const isBatch = Array.isArray(text);
+    const entries = isBatch ? result : [result];
+    if (
+      !Array.isArray(entries) ||
+      entries.length !== (isBatch ? text.length : 1)
+    )
+      throw new Error("Invalid translation response size");
+    return isBatch ? entries.map((entry) => entry?.text) : entries[0]?.text;
   } catch {
     // Do not expose SDK errors that may contain request credentials.
     throw new HttpsError(
@@ -287,7 +294,7 @@ const replaceSpans = (text, spans, render) => {
   });
   return output + text.slice(offset);
 };
-const protectedTranslation = async (text, spans, targetLang) => {
+const protectTranslation = (text, spans) => {
   // DeepL's documented XML ignoreTags preserve our dictionary translations.
   // https://github.com/DeepL/deepl-node#text-translation-options
   let offset = 0,
@@ -299,10 +306,19 @@ const protectedTranslation = async (text, spans, targetLang) => {
     offset = span.end;
   });
   xml += escapeXML(text.slice(offset)) + "</menu_text>";
-  const translated = await translateWithDeepL(xml, targetLang, {
-    tagHandling: "xml",
-    ignoreTags: spans.map((_, index) => `d${index}`),
-  });
+  return xml;
+};
+const protectedOptions = (spanCount) =>
+  spanCount
+    ? {
+        tagHandling: "xml",
+        ignoreTags: Array.from(
+          { length: spanCount },
+          (_, index) => `d${index}`
+        ),
+      }
+    : {};
+const readProtectedTranslation = (translated, spans) => {
   const wrapper = translated
     .trim()
     .match(/^<menu_text>([\s\S]*)<\/menu_text>$/);
@@ -336,21 +352,18 @@ const validateTranslation = (text, targetLang, useDictionary) => {
   if (typeof useDictionary !== "boolean")
     throw new HttpsError("invalid-argument", "辞書使用の指定が不正です");
 };
-const translate = async (
-  text,
-  targetLang,
-  useDictionary,
-  allowFallback = false
-) => {
+const prepareTranslation = async (text, targetLang, useDictionary) => {
   validateTranslation(text, targetLang, useDictionary);
   if (/^[\d\s]+$/.test(text))
     return {
-      translatedText: text,
-      fromCache: false,
-      method: "passthrough",
-      status: "ready",
-      foundTermsCount: 0,
-      usedDictionary: false,
+      result: {
+        translatedText: text,
+        fromCache: false,
+        method: "passthrough",
+        status: "ready",
+        foundTermsCount: 0,
+        usedDictionary: false,
+      },
     };
 
   const foundTerms = useDictionary ? await findSpecializedTerms(text) : [];
@@ -361,34 +374,32 @@ const translate = async (
     .digest("hex");
   const cacheKey = `v3:${useDictionary ? `dictionary:${revision}` : "deepl_only"}:${text}`;
   const cached = await checkCache(cacheKey, targetLang);
-  if (cached) return { ...cached, fromCache: true };
-  let translatedText;
-  let method = useDictionary ? "deepl_api" : "deepl_only";
-  try {
-    translatedText = spans.length
-      ? await protectedTranslation(text, spans, targetLang)
-      : await translateWithDeepL(text, targetLang);
-  } catch (error) {
-    if (
-      !allowFallback ||
-      !useDictionary ||
-      error.code === "failed-precondition"
-    )
-      throw error;
-    if (!spans.length) throw error;
-    translatedText = replaceSpans(text, spans, (span) => span.translation);
-    return {
-      translatedText,
-      fromCache: false,
-      method: "dictionary_fallback",
-      status: "partial",
-      foundTermsCount: spans.length,
-      usedDictionary: true,
-    };
-  }
-  if (spans.length) method = "hybrid";
+  if (cached) return { result: { ...cached, fromCache: true } };
+  return {
+    cacheKey,
+    text,
+    spans,
+    method: spans.length
+      ? "hybrid"
+      : useDictionary
+        ? "deepl_api"
+        : "deepl_only",
+  };
+};
+
+const translationInput = ({ text, spans }) =>
+  spans.length ? protectTranslation(text, spans) : text;
+
+const finishTranslation = async (plan, response, targetLang) => {
+  if (typeof response !== "string" || !response.trim())
+    throw new HttpsError("unavailable", "翻訳結果の形式が不正です", {
+      reason: "translation_response_invalid",
+    });
+  const { spans, method, cacheKey } = plan;
   const result = {
-    translatedText,
+    translatedText: spans.length
+      ? readProtectedTranslation(response, spans)
+      : response,
     method,
     status: "ready",
     foundTermsCount: spans.length,
@@ -396,6 +407,119 @@ const translate = async (
   };
   await saveToCache(cacheKey, targetLang, result);
   return { ...result, fromCache: false };
+};
+
+const translate = async (text, targetLang, useDictionary) => {
+  const plan = await prepareTranslation(text, targetLang, useDictionary);
+  if (plan.result) return plan.result;
+  try {
+    const response = await translateWithDeepL(
+      translationInput(plan),
+      targetLang,
+      protectedOptions(plan.spans.length)
+    );
+    return await finishTranslation(plan, response, targetLang);
+  } catch (error) {
+    if (!plan.spans.length || error.code === "failed-precondition") throw error;
+    return {
+      translatedText: replaceSpans(
+        text,
+        plan.spans,
+        (span) => span.translation
+      ),
+      fromCache: false,
+      method: "dictionary_fallback",
+      status: "partial",
+      foundTermsCount: plan.spans.length,
+      usedDictionary: true,
+    };
+  }
+};
+
+// The SDK sends URL-encoded form data. Count the fixed and optional fields
+// it adds within DeepL's 128 KiB limit. Windows bound prepared XML in memory.
+const MAX_TEXTS_PER_REQUEST = 40;
+const MAX_DEEPL_FORM_BYTES = 128 * 1024;
+const formBytes = (values) =>
+  Buffer.byteLength(new URLSearchParams(values).toString());
+
+const assertBatchTime = (expiresAt) => {
+  if (Date.now() >= expiresAt)
+    throw new HttpsError("aborted", "翻訳の更新期限が切れました。");
+};
+
+const withTranslationContext = async (task, action) => {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof HttpsError)
+      throw new HttpsError(error.code, error.message, {
+        ...error.details,
+        field: task.field,
+        mode: task.useDictionary ? "dictionary" : "deepl_only",
+        documentPath: task.path,
+        status: "failed",
+      });
+    throw new HttpsError("internal", "翻訳処理に失敗しました");
+  }
+};
+
+const fillTranslations = async (pending, targetLang, expiresAt) => {
+  const bySpanCount = new Map();
+  for (const task of pending.values()) {
+    const count = task.plan.spans.length;
+    if (!bySpanCount.has(count)) bySpanCount.set(count, []);
+    bySpanCount.get(count).push(task);
+  }
+  for (const [count, tasks] of bySpanCount) {
+    const options = protectedOptions(count);
+    const optionBytes = formBytes({
+      target_lang: DEEPL_TARGET_LANGUAGES[targetLang],
+      source_lang: "ja",
+      show_billed_characters: "1",
+      ...(count
+        ? { tag_handling: "xml", ignore_tags: options.ignoreTags.join(",") }
+        : {}),
+    });
+    const send = async (batch) => {
+      assertBatchTime(expiresAt);
+      const responses = await withTranslationContext(batch[0], () =>
+        translateWithDeepL(
+          batch.map(({ input }) => input),
+          targetLang,
+          options
+        )
+      );
+      for (const [index, task] of batch.entries()) {
+        const result = await withTranslationContext(task, () =>
+          finishTranslation(task.plan, responses[index], targetLang)
+        );
+        for (const apply of task.apply) apply(result);
+      }
+    };
+    let chunk = [];
+    let bytes = optionBytes;
+    for (const task of tasks) {
+      const input = translationInput(task.plan);
+      const size = formBytes({ text: input }) + 1;
+      if (size + optionBytes > MAX_DEEPL_FORM_BYTES)
+        await withTranslationContext(task, () => {
+          throw new HttpsError(
+            "invalid-argument",
+            "翻訳リクエストのサイズが上限を超えています。"
+          );
+        });
+      if (chunk.length && bytes + size > MAX_DEEPL_FORM_BYTES) {
+        await send(chunk);
+        chunk = [];
+        bytes = optionBytes;
+      }
+      chunk.push({ ...task, input });
+      bytes += size;
+    }
+    if (chunk.length) await send(chunk);
+  }
+  pending.clear();
 };
 
 const {
@@ -412,7 +536,7 @@ exports.translateText = onAppCall(
   async (request) => {
     await requireStaff(request);
     const { text, targetLang, useDictionary = true } = request.data || {};
-    return translate(text, targetLang, useDictionary, true);
+    return translate(text, targetLang, useDictionary);
   }
 );
 
@@ -492,47 +616,49 @@ exports.batchTranslateMenu = onAppCall(
           "一括翻訳は料理・カテゴリ合計450件以下で実行してください"
         );
       const updates = [];
+      const pending = new Map();
+      const modes = generateBothModes ? [true, false] : [true];
       for (const doc of documents) {
         const menuItem = doc.data();
-        const updateData = {};
+        const data = {};
+        let shouldUpdate = false;
         for (const field of ["name", "description"]) {
           const source = menuItem[`${field}_ja`];
           if (!source) continue;
-          for (const useDictionary of generateBothModes
-            ? [true, false]
-            : [true]) {
-            if (Date.now() >= expiresAt)
-              throw new HttpsError("aborted", "翻訳の更新期限が切れました。");
-            let result;
-            try {
-              result = await translate(source, targetLang, useDictionary);
-            } catch (error) {
-              if (error instanceof HttpsError)
-                throw new HttpsError(error.code, error.message, {
-                  ...error.details,
-                  field,
-                  mode: useDictionary ? "dictionary" : "deepl_only",
-                  documentPath: doc.ref.path,
-                  status: "failed",
-                });
-              throw new HttpsError("internal", "翻訳処理に失敗しました");
-            }
+          shouldUpdate = true;
+          for (const useDictionary of modes) {
+            assertBatchTime(expiresAt);
+            const task = { field, useDictionary, path: doc.ref.path };
+            const plan = await withTranslationContext(task, () =>
+              prepareTranslation(source, targetLang, useDictionary)
+            );
             const key = `${field}_${targetLang}${useDictionary ? "" : "_nodic"}`;
-            updateData[key] = result.translatedText;
-            updateData[`${key}_translation`] = {
-              schemaVersion: 1,
-              sourceText: source,
-              mode: useDictionary ? "dictionary" : "deepl_only",
-              method: result.method,
-              status: result.status,
-              usedDictionary: result.usedDictionary,
-              foundTermsCount: result.foundTermsCount,
+            const apply = (result) => {
+              data[key] = result.translatedText;
+              data[`${key}_translation`] = {
+                schemaVersion: 1,
+                sourceText: source,
+                mode: useDictionary ? "dictionary" : "deepl_only",
+                method: result.method,
+                status: result.status,
+                usedDictionary: result.usedDictionary,
+                foundTermsCount: result.foundTermsCount,
+              };
             };
+            if (plan.result) {
+              apply(plan.result);
+            } else {
+              if (!pending.has(plan.cacheKey))
+                pending.set(plan.cacheKey, { ...task, plan, apply: [] });
+              pending.get(plan.cacheKey).apply.push(apply);
+              if (pending.size >= MAX_TEXTS_PER_REQUEST)
+                await fillTranslations(pending, targetLang, expiresAt);
+            }
           }
         }
-        if (Object.keys(updateData).length)
-          updates.push({ ref: doc.ref, data: updateData });
+        if (shouldUpdate) updates.push({ ref: doc.ref, data });
       }
+      await fillTranslations(pending, targetLang, expiresAt);
       memory.beforeCommit = translationMemory();
       await db.runTransaction(async (tx) => {
         const job = (await tx.get(jobRef)).data();
