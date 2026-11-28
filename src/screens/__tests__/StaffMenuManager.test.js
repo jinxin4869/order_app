@@ -201,3 +201,41 @@ test("an editor opens the item editor and regenerates both languages", async () 
   await fireEvent.press(screen.getByRole("button", { name: "一覧に戻る" }));
   expect(await screen.findByText("テスト店：注文受付中")).toBeTruthy();
 });
+
+test("explains when another staff member is already updating translations", async () => {
+  batchTranslateMenu.mockRejectedValueOnce(
+    new Error("Callable failure", {
+      cause: { details: { reason: "translation_in_progress" } },
+    })
+  );
+  const screen = await render(
+    <StaffMenuManager restaurantId="rest-test" canEditMenu />
+  );
+  await fireEvent.press(
+    await screen.findByRole("button", { name: "翻訳を更新" })
+  );
+  await confirm("更新する");
+  expect(await screen.findByText(/別の端末で翻訳を更新中です/)).toBeTruthy();
+  expect(batchTranslateMenu).toHaveBeenCalledTimes(1);
+});
+
+test("reports that English was saved when Chinese is refused", async () => {
+  batchTranslateMenu.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(
+    new Error("Callable failure", {
+      cause: { details: { reason: "translation_in_progress" } },
+    })
+  );
+  const screen = await render(
+    <StaffMenuManager restaurantId="rest-test" canEditMenu />
+  );
+  await fireEvent.press(
+    await screen.findByRole("button", { name: "翻訳を更新" })
+  );
+  await confirm("更新する");
+  expect(
+    await screen.findByText(
+      /英語の更新は完了しました。中国語の更新を完了できませんでした。別の端末で翻訳を更新中です/
+    )
+  ).toBeTruthy();
+  expect(batchTranslateMenu).toHaveBeenCalledTimes(2);
+});

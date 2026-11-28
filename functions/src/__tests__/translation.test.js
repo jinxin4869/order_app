@@ -41,7 +41,15 @@ beforeEach(() => {
   process.env.DEEPL_API_KEY = "synthetic-test-key-not-a-real-secret";
   mockTranslate = jest.fn(async () => ({ text: "Synthetic translation" }));
   mockDb = createFirestore();
-  mockGetUser = jest.fn(async () => staffUser());
+  mockGetUser = jest.fn(async () =>
+    staffUser({
+      customClaims: {
+        role: "staff",
+        restaurantId: "rest-test",
+        canEditMenu: true,
+      },
+    })
+  );
   api = require("../translation");
 });
 test("unsupported target languages are rejected by the real handler", async () => {
@@ -112,6 +120,17 @@ test.each([
     expect(mockDb.writes).toHaveLength(0);
   }
 );
+test("staff without menu edit permission do not acquire a translation lease", async () => {
+  mockGetUser.mockResolvedValueOnce(staffUser());
+  await expect(
+    api.batchTranslateMenu({
+      auth: staff(),
+      data: { restaurantId: "rest-test", targetLang: "en" },
+    })
+  ).rejects.toMatchObject({ code: "permission-denied" });
+  expect(mockDb.writes).toHaveLength(0);
+  expect(mockTranslate).not.toHaveBeenCalled();
+});
 test("staff can translate their own store", async () => {
   expect(
     await api.batchTranslateMenu({
@@ -359,7 +378,8 @@ test("lost protected tags cannot be cached or committed as hybrid success", asyn
       data: { restaurantId: "rest-test", targetLang: "en" },
     })
   ).rejects.toMatchObject({ code: "unavailable" });
-  expect(mockDb.writes).toHaveLength(0);
+  expect(mockDb.writes.map(({ path }) => path)).toEqual([translationJob]);
+  expect(mockDb.read(translationJob)).toBeUndefined();
 });
 test("dictionary revisions invalidate hybrid cache while methods without applied terms stay truthful", async () => {
   dictionary();
@@ -493,3 +513,76 @@ test.each([
     );
   }
 );
+
+const translationJob = "restaurants/rest-test/translation_jobs/batch";
+const batchRequest = (targetLang = "en") => ({
+  auth: staff(),
+  data: { restaurantId: "rest-test", targetLang },
+});
+
+test("a second batch for the same store is rejected even in another language", async () => {
+  mockDb.seed("restaurants/rest-test/menu_items/dish", { name_ja: "試験料理" });
+  let finish;
+  let started;
+  const translating = new Promise((resolve) => {
+    started = resolve;
+  });
+  mockTranslate.mockImplementationOnce(() => {
+    started();
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  const first = api.batchTranslateMenu(batchRequest());
+  await translating;
+  try {
+    await expect(
+      api.batchTranslateMenu(batchRequest("zh"))
+    ).rejects.toMatchObject({
+      code: "failed-precondition",
+      details: { reason: "translation_in_progress" },
+    });
+    expect(mockTranslate).toHaveBeenCalledTimes(1);
+  } finally {
+    finish({ text: "Synthetic translation" });
+    await first;
+  }
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
+
+test("an expired translation lease is replaced and cleared when the next job succeeds", async () => {
+  mockDb.seed(translationJob, { owner: "old-job", expiresAt: Date.now() - 1 });
+  await expect(api.batchTranslateMenu(batchRequest())).resolves.toMatchObject({
+    count: 0,
+  });
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
+
+test("a replaced job cannot publish results or release its replacement's lease", async () => {
+  const dish = "restaurants/rest-test/menu_items/dish";
+  mockDb.seed(dish, { name_ja: "試験料理" });
+  const replacement = { owner: "replacement", expiresAt: Date.now() + 600000 };
+  mockTranslate.mockImplementationOnce(async () => {
+    mockDb.seed(translationJob, replacement);
+    return { text: "Old result" };
+  });
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toMatchObject({
+    code: "aborted",
+  });
+  expect(mockDb.read(dish)).toEqual({ name_ja: "試験料理" });
+  expect(mockDb.read(translationJob)).toEqual(replacement);
+});
+
+test("a failed publication rolls back menu updates and releases the lease", async () => {
+  const first = "restaurants/rest-test/menu_items/first";
+  const second = "restaurants/rest-test/menu_items/second";
+  mockDb.seed(first, { name_ja: "料理一" });
+  mockDb.seed(second, { name_ja: "料理二" });
+  mockDb.failNextWrite(second);
+  await expect(api.batchTranslateMenu(batchRequest())).rejects.toThrow(
+    "Synthetic write failure"
+  );
+  expect(mockDb.read(first)).toEqual({ name_ja: "料理一" });
+  expect(mockDb.read(second)).toEqual({ name_ja: "料理二" });
+  expect(mockDb.read(translationJob)).toBeUndefined();
+});
