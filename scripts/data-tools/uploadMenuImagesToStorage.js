@@ -22,12 +22,13 @@ admin.initializeApp({
 });
 
 const db = admin.firestore();
+// Firestore と同じく、credentials.json のプロジェクトの既定のバケットに上げる
 const bucket = admin
   .storage()
-  .bucket("qr-order-system-f1acb.firebasestorage.app");
+  .bucket(`${serviceAccount.project_id}.firebasestorage.app`);
 
 // 定数
-const IMAGES_DIR = path.join(__dirname, "..", "assets", "images", "menu");
+const IMAGES_DIR = path.join(__dirname, "..", "..", "assets", "images", "menu");
 const STORAGE_PREFIX = "menu_images";
 
 /**

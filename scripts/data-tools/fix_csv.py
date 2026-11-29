@@ -4,6 +4,7 @@ Fix malformed CSV file by properly handling quoted fields
 """
 
 import csv
+import os
 import sys
 
 def fix_csv(input_file, output_file):
@@ -53,7 +54,8 @@ def fix_csv(input_file, output_file):
     print(f"Output written to: {output_file}")
 
 if __name__ == '__main__':
-    input_file = '../料理データ.csv'
-    output_file = '../料理データ.csv'
+    # リポジトリ直下の CSV を、実行した場所によらず指す
+    input_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '料理データ.csv')
+    output_file = input_file
 
     fix_csv(input_file, output_file)
