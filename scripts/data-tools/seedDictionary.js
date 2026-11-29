@@ -10,16 +10,17 @@
  *   node seedDictionary.js --clear   # 既存辞書を削除してから投入
  */
 
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 // Firebase Admin SDK の初期化（seedData.jsと同じ方式）
 const serviceAccount = require("./credentials.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
-const db = admin.firestore();
+const db = getFirestore();
 
 // ===== 設計書(dictionary_design.md)の50エントリ =====
 
@@ -609,8 +610,8 @@ async function seedDictionary() {
     batch.set(docRef, {
       ...data,
       usage_count: 0,
-      created_at: admin.firestore.FieldValue.serverTimestamp(),
-      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+      created_at: FieldValue.serverTimestamp(),
+      updated_at: FieldValue.serverTimestamp(),
     });
   }
 

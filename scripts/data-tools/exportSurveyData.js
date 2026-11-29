@@ -11,17 +11,18 @@
  *   survey/survey_translation_data.json
  */
 
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
 const fs = require("fs");
 const path = require("path");
 
 const serviceAccount = require("./credentials.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
-const db = admin.firestore();
+const db = getFirestore();
 
 // アンケート対象メニュー項目の日本語名（Part A: 料理名翻訳 10問）
 const SURVEY_ITEMS_PART_A = [

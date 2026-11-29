@@ -13,7 +13,8 @@
  *   └─ tables/{tableId}
  */
 
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const fs = require("fs");
 const path = require("path");
 const csv = require("csv-parser");
@@ -25,11 +26,11 @@ const DISH_DATA_CSV = path.join(__dirname, "..", "..", "料理データ.csv");
 // Firebase Admin SDK の初期化
 const serviceAccount = require("./credentials.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
-const db = admin.firestore();
+const db = getFirestore();
 
 // プレースホルダー画像URL生成関数（Lorem Picsum使用）
 function getPlaceholderImage(dishName) {
@@ -144,7 +145,7 @@ const restaurantsData = [
     is_active: true,
     default_language: "ja",
     supported_languages: ["ja", "en", "zh"],
-    created_at: admin.firestore.FieldValue.serverTimestamp(),
+    created_at: FieldValue.serverTimestamp(),
   },
   {
     id: "rest003",
@@ -159,7 +160,7 @@ const restaurantsData = [
     is_active: true,
     default_language: "ja",
     supported_languages: ["ja", "en", "zh"],
-    created_at: admin.firestore.FieldValue.serverTimestamp(),
+    created_at: FieldValue.serverTimestamp(),
   },
   {
     id: "rest004",
@@ -174,7 +175,7 @@ const restaurantsData = [
     is_active: true,
     default_language: "ja",
     supported_languages: ["ja", "en", "zh"],
-    created_at: admin.firestore.FieldValue.serverTimestamp(),
+    created_at: FieldValue.serverTimestamp(),
   },
 ];
 
@@ -190,7 +191,7 @@ function generateTablesData(restaurantId, tableCount) {
       capacity: i % 3 === 0 ? 6 : i % 2 === 0 ? 4 : 2,
       status: "available",
       qr_code: `${restaurantId}/table${String(i).padStart(3, "0")}`,
-      created_at: admin.firestore.FieldValue.serverTimestamp(),
+      created_at: FieldValue.serverTimestamp(),
     });
   }
   return tables;
@@ -549,7 +550,7 @@ function generateActualMenuItems(dishData, restaurantId) {
                     ? 10
                     : 5,
       order: order++,
-      created_at: admin.firestore.FieldValue.serverTimestamp(),
+      created_at: FieldValue.serverTimestamp(),
     });
   });
 
@@ -759,7 +760,7 @@ function loadMenuItemsFromCSV(menuData, restaurantId) {
       spicy_level: parseInt(item.spicy_level, 10) || 0,
       cooking_time: parseInt(item.cooking_time, 10) || 10,
       order: order,
-      created_at: admin.firestore.FieldValue.serverTimestamp(),
+      created_at: FieldValue.serverTimestamp(),
     });
     order++;
   });
@@ -829,7 +830,7 @@ async function seedData() {
         const categoryData = {
           ...category,
           is_available: true,
-          created_at: admin.firestore.FieldValue.serverTimestamp(),
+          created_at: FieldValue.serverTimestamp(),
         };
         delete categoryData.id;
 
