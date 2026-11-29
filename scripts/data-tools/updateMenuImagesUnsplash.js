@@ -8,17 +8,18 @@
  * 注意: Unsplash無料枠は50リクエスト/時間の制限あり
  */
 
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
 require("dotenv").config({ path: require("path").join(__dirname, ".env") });
 
 // Firebase Admin SDK の初期化
 const serviceAccount = require("./credentials.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
-const db = admin.firestore();
+const db = getFirestore();
 
 // Unsplash API設定
 const UNSPLASH_ACCESS_KEY = process.env.UNSPLASH_ACCESS_KEY;

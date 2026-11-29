@@ -10,22 +10,24 @@
  *   2. Firebase Storage のルールをデプロイ済み: firebase deploy --only storage
  */
 
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
+const { getStorage } = require("firebase-admin/storage");
 const fs = require("fs");
 const path = require("path");
 
 // Firebase Admin SDK の初期化
 const serviceAccount = require("./credentials.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
+initializeApp({
+  credential: cert(serviceAccount),
 });
 
-const db = admin.firestore();
+const db = getFirestore();
 // Firestore と同じく、credentials.json のプロジェクトの既定のバケットに上げる
-const bucket = admin
-  .storage()
-  .bucket(`${serviceAccount.project_id}.firebasestorage.app`);
+const bucket = getStorage().bucket(
+  `${serviceAccount.project_id}.firebasestorage.app`
+);
 
 // 定数
 const IMAGES_DIR = path.join(__dirname, "..", "..", "assets", "images", "menu");
