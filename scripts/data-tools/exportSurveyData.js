@@ -140,6 +140,7 @@ async function exportSurveyData() {
   const outputPath = path.join(
     __dirname,
     "..",
+    "..",
     "survey",
     "survey_translation_data.json"
   );

@@ -16,7 +16,9 @@
 
 英語・中国語の翻訳（辞書あり・なし）は、スクリプトではなくスタッフ画面のメニュー管理の「翻訳を更新」（`batchTranslateMenu`）で作ります。この方法だけが、画面が必要とする翻訳のメタデータ（`<field>_translation`）を保存します（[翻訳の生成・比較](../../docs/translation_contract.md)）。以前の `generateBothTranslations.js` はメタデータを保存しないため削除しました。
 
-`exportSurveyData.js` は翻訳の本文だけを書き出し、メタデータは確認しません。「翻訳を更新」で作り直す前のデータを書き出すと、未検証の訳が混ざります。
+`exportSurveyData.js` は翻訳の本文だけを書き出し、メタデータは確認しません。「翻訳を更新」で作り直す前のデータを書き出すと、未検証の訳が混ざります。書き出し先は、リポジトリ直下の `survey/survey_translation_data.json` です。
+
+`uploadMenuImagesToStorage.js` は、リポジトリ直下の `assets/images/menu/` の画像を、`credentials.json` のプロジェクトの既定のバケット（`<project_id>.firebasestorage.app`）へ上げます。
 
 ## 🎯 新機能
 
@@ -49,7 +51,7 @@ npm install
 
 ### データの投入
 
-CSVファイル（`料理データ.csv` と `料理法.csv`）からデータを読み込み、Firestoreに投入します。
+リポジトリ直下の `menu_items.csv` からデータを読み込み、Firestoreに投入します。`menu_items.csv` がないときは、`料理データ.csv` からメニューを生成します。
 
 ```bash
 cd scripts/data-tools
@@ -57,6 +59,8 @@ npm run seed
 ```
 
 ### 既存データをクリアしてから投入
+
+`menu_items.csv` か `料理データ.csv` が見つからないときは、何も削除せずに終了します。
 
 ```bash
 npm run seed:clear

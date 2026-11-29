@@ -18,6 +18,10 @@ const fs = require("fs");
 const path = require("path");
 const csv = require("csv-parser");
 
+// 入力の CSV はリポジトリ直下にある
+const MENU_ITEMS_CSV = path.join(__dirname, "..", "..", "menu_items.csv");
+const DISH_DATA_CSV = path.join(__dirname, "..", "..", "料理データ.csv");
+
 // Firebase Admin SDK の初期化
 const serviceAccount = require("./credentials.json");
 
@@ -772,12 +776,8 @@ async function seedData() {
 
     // CSVファイルの読み込み
     console.log("📄 CSVファイルを読み込み中...");
-    const menuItemsData = await readCSV(
-      path.join(__dirname, "..", "menu_items.csv")
-    );
-    const dishData = await readCSV(
-      path.join(__dirname, "..", "料理データ.csv")
-    );
+    const menuItemsData = await readCSV(MENU_ITEMS_CSV);
+    const dishData = await readCSV(DISH_DATA_CSV);
     console.log(`  ✓ メニューアイテム: ${menuItemsData.length}件`);
     console.log(`  ✓ 辞書データ: ${dishData.length}件\n`);
 
@@ -965,6 +965,17 @@ async function clearData() {
 const args = process.argv.slice(2);
 
 if (args.includes("--clear")) {
+  // CSV が見つからないと、削除したあとで旧形式の生成に進んでしまうため、削除の前に確かめる
+  const missing = [MENU_ITEMS_CSV, DISH_DATA_CSV].filter(
+    (file) => !fs.existsSync(file)
+  );
+  if (!args.includes("--clear-only") && missing.length > 0) {
+    console.error(
+      `❌ CSVファイルが見つからないため、削除せずに終了します:\n  ${missing.join("\n  ")}`
+    );
+    process.exit(1);
+  }
+
   clearData()
     .then(() => {
       if (!args.includes("--clear-only")) {
